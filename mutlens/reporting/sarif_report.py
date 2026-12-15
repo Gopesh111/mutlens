@@ -142,7 +142,7 @@ def format_sarif(report: AnalysisReport) -> str:
                     "driver": {
                         "name": "MutLens",
                         "version": __version__,
-                        "informationUri": "https://github.com/mutlens/mutlens",
+                        "informationUri": "https://github.com/Gopesh111/mutlens",
                         "rules": _RULE_DEFINITIONS,
                     }
                 },

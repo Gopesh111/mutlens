@@ -58,7 +58,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for rule definitions, mutation 
 Requires **Python 3.11+** and `pytest>=7.4` (no paid API keys or external services).
 
 ```bash
-git clone <repository-url>
+git clone https://github.com/Gopesh111/mutlens.git
 cd mutlens
 python -m venv .venv
 # Linux/macOS:
