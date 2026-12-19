@@ -59,8 +59,13 @@ class AssertionProfile:
     total_real_assertions: int = 0
     strong_assertions: int = 0
     weak_existence_assertions: int = 0
+    status_only_assertions: int = 0
     mock_assertions: int = 0
     exception_assertions: int = 0
+
+
+_HEALTH_TEST_MARKERS: tuple[str, ...] = ("health", "ping", "ready", "readiness", "liveness", "alive", "heartbeat")
+_STATUS_ATTR_NAMES: frozenset[str] = frozenset({"status_code", "status", "ok"})
 
 
 def analyze_assertions(
@@ -74,6 +79,7 @@ def analyze_assertions(
     tainted_vars: set[str] = set()
     mock_var_names: set[str] = set()
     weak_candidates: list[tuple[ast.AST, str]] = []
+    status_candidates: list[tuple[ast.AST, str]] = []
     skipped = False
 
     # Include test parameters named `*mock*` or `*patch*` (e.g. `@patch(...) def test_x(mock_fn):`)
@@ -149,6 +155,13 @@ def analyze_assertions(
                     elif attr in {"assertRaises", "assertRaisesRegex"}:
                         profile.exception_assertions += 1
                         profile.strong_assertions += 1
+                    elif attr == "assertEqual" and len(node.args) >= 2:
+                        status_desc = _classify_status_pair(node.args[0], node.args[1])
+                        if status_desc is not None:
+                            profile.status_only_assertions += 1
+                            status_candidates.append((node, status_desc))
+                        else:
+                            profile.strong_assertions += 1
                     else:
                         profile.strong_assertions += 1
                 elif attr.startswith("assert_"):
@@ -229,13 +242,18 @@ def analyze_assertions(
                 )
                 continue
 
-            # Classify existence/type-only vs strong assertions
+            # Classify existence/type-only and HTTP status-only vs strong value assertions
             weak_kind = _classify_existence_only(node.test)
             if weak_kind is not None:
                 profile.weak_existence_assertions += 1
                 weak_candidates.append((node, weak_kind))
             else:
-                profile.strong_assertions += 1
+                status_kind = _classify_status_only_assert(node.test)
+                if status_kind is not None:
+                    profile.status_only_assertions += 1
+                    status_candidates.append((node, status_kind))
+                else:
+                    profile.strong_assertions += 1
 
     # TS003: test relies solely on existence/type-only assertions (no strong value checks)
     if (
@@ -259,6 +277,37 @@ def analyze_assertions(
                 ),
                 evidence=safe_unparse(first_node),
                 remediation="Add assertions verifying exact expected values, fields, or invariants.",
+            )
+        )
+
+    # TS009: test checks only HTTP/success status codes without asserting response body or domain state.
+    # Skipped for dedicated health/probe tests and error-status (4xx/5xx) contract checks.
+    if (
+        status_candidates
+        and profile.strong_assertions == 0
+        and profile.exception_assertions == 0
+        and not _is_health_probe_test(test_fn.name)
+    ):
+        first_node, status_kind = status_candidates[0]
+        findings.append(
+            StaticFinding(
+                rule_id="TS009",
+                rule_name="status-only-assertion",
+                severity=Severity.LOW,
+                file=module.rel_path,
+                line=first_node.lineno,
+                end_line=getattr(first_node, "end_lineno", first_node.lineno),
+                test_name=test_fn.qualname,
+                message=(
+                    f"Test `{test_fn.qualname}` asserts only {status_kind} without verifying "
+                    "response payload fields or downstream state changes."
+                ),
+                evidence=safe_unparse(first_node),
+                remediation=(
+                    "If this endpoint computes or returns domain data, assert key payload fields or state changes; "
+                    "suppress with `# mutlens: ignore=TS009` if status verification is the sole goal."
+                ),
+                evidence_kind="structural_pattern",
             )
         )
 
@@ -408,3 +457,66 @@ def _is_zero(node: ast.AST) -> bool:
 
 def _is_len_call(node: ast.AST) -> bool:
     return isinstance(node, ast.Call) and expr_to_dotted_name(node.func) == "len"
+
+
+def _is_health_probe_test(test_name: str) -> bool:
+    low = test_name.lower()
+    return any(tok in low for tok in _HEALTH_TEST_MARKERS)
+
+
+def _extract_status_attr(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Attribute) and node.attr in _STATUS_ATTR_NAMES:
+        return node.attr
+    return None
+
+
+def _is_success_status_target(node: ast.AST) -> int | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, int):
+        if 200 <= node.value < 300:
+            return node.value
+        return None
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        vals = [
+            elt.value
+            for elt in node.elts
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, int)
+        ]
+        if vals and len(vals) == len(node.elts) and all(200 <= v < 300 for v in vals):
+            return vals[0]
+    if isinstance(node, ast.Attribute):
+        if node.attr in {"OK", "CREATED", "ACCEPTED", "NO_CONTENT"} or node.attr.startswith("HTTP_2"):
+            return 200
+    return None
+
+
+def _classify_status_pair(left: ast.AST, right: ast.AST) -> str | None:
+    attr = _extract_status_attr(left)
+    other = right
+    if attr is None:
+        attr = _extract_status_attr(right)
+        other = left
+    if attr is None:
+        return None
+    if attr == "ok" and isinstance(other, ast.Constant) and other.value is True:
+        return "HTTP success flag (`.ok is True`)"
+    code = _is_success_status_target(other)
+    if code is not None:
+        return f"HTTP status check (`.{attr} == {code}`)"
+    return None
+
+
+def _classify_status_only_assert(expr: ast.AST) -> str | None:
+    """Detect `assert resp.status_code == 200`, `resp.status_code < 400`, or `assert resp.ok`."""
+    if isinstance(expr, ast.Attribute) and expr.attr == "ok":
+        return "HTTP success flag (`.ok`)"
+
+    if isinstance(expr, ast.Compare) and len(expr.ops) == 1 and len(expr.comparators) == 1:
+        op = expr.ops[0]
+        left, right = expr.left, expr.comparators[0]
+        if isinstance(op, (ast.Eq, ast.Is, ast.In)):
+            return _classify_status_pair(left, right)
+        if isinstance(op, ast.Lt):
+            attr = _extract_status_attr(left)
+            if attr and isinstance(right, ast.Constant) and isinstance(right.value, int) and right.value in {300, 400}:
+                return f"broad status range (`.{attr} < {right.value}`)"
+    return None

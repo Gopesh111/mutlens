@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import ctypes
+from ctypes import wintypes
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -12,7 +15,7 @@ import textwrap
 import time
 
 from mutlens.config import MutLensConfig
-from mutlens.models import MutantResult, MutantStatus, SourceTestLink
+from mutlens.models import MutantResult, MutantStatus, SourceTestLink, to_pytest_node_id
 from mutlens.mutation.operators import GeneratedMutant
 
 
@@ -187,27 +190,115 @@ def run_mutations(
     return results, True, notes
 
 
+_SENSITIVE_FILE_NAMES: frozenset[str] = frozenset(
+    {
+        ".aws",
+        ".ssh",
+        ".npmrc",
+        ".pypirc",
+        ".netrc",
+        ".git-credentials",
+        "credentials.json",
+        "secrets.json",
+        "secrets.yaml",
+        "secrets.yml",
+        "service-account.json",
+        "id_rsa",
+        "id_rsa.pub",
+        "id_ed25519",
+        "id_ed25519.pub",
+        "id_ecdsa",
+        "id_ecdsa.pub",
+        "id_dsa",
+    }
+)
+_SENSITIVE_FILE_SUFFIXES: tuple[str, ...] = (".pem", ".key", ".p12", ".pfx", ".jks", ".keystore")
+_SAFE_DOTENV_EXAMPLES: frozenset[str] = frozenset({".env.example", ".env.sample", ".env.template"})
+
+
+def _is_sensitive_entry_name(name: str) -> bool:
+    low = name.lower()
+    if low in _SAFE_DOTENV_EXAMPLES:
+        return False
+    if low == ".env" or low.startswith(".env."):
+        return True
+    if low in _SENSITIVE_FILE_NAMES:
+        return True
+    return any(low.endswith(ext) for ext in _SENSITIVE_FILE_SUFFIXES)
+
+
 def _copy_project_for_isolation(src: Path, dst: Path, cfg: MutLensConfig) -> None:
-    def _ignore(_dir: str, names: list[str]) -> set[str]:
+    src_root = src.resolve()
+
+    def _ignore(dirpath: str, names: list[str]) -> set[str]:
         ignored: set[str] = set()
+        dir_path = Path(dirpath)
         for name in names:
             if name in cfg.ignore_dirs or name.endswith(".egg-info") or name.startswith(".mutlens"):
                 ignored.add(name)
+                continue
+            if _is_sensitive_entry_name(name):
+                ignored.add(name)
+                continue
+            candidate = dir_path / name
+            if candidate.is_symlink():
+                try:
+                    resolved = candidate.resolve(strict=False)
+                except OSError:
+                    ignored.add(name)
+                    continue
+                if not resolved.is_relative_to(src_root):
+                    ignored.add(name)
         return ignored
 
     shutil.copytree(src, dst, ignore=_ignore, symlinks=True)
 
 
+_SAFE_ENV_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "PATHEXT",
+        "KEYSTORE",
+        "TERM",
+        "TERM_PROGRAM",
+        "COLORTERM",
+        "HOME",
+        "USERPROFILE",
+        "USERNAME",
+        "USER",
+        "PATH",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "OS",
+        "TMP",
+        "TEMP",
+        "VIRTUAL_ENV",
+        "CONDA_PREFIX",
+        "LANG",
+        "PYTHONPATH",
+        "PYTHONHOME",
+    }
+)
 _SENSITIVE_ENV_MARKERS: tuple[str, ...] = (
     "KEY",
     "TOKEN",
     "SECRET",
     "PASSWORD",
     "PASSWD",
+    "PASSPHRASE",
+    "PGPASS",
     "CREDENTIAL",
     "AUTH",
     "PRIVATE",
     "DSN",
+    "WEBHOOK",
+    "COOKIE",
+    "SESSION",
+    "SALT",
+    "SIGNATURE",
+    "SIGNING",
+    "CERT",
+    "LICENSE",
 )
 _SENSITIVE_ENV_PREFIXES: tuple[str, ...] = (
     "AWS_",
@@ -215,18 +306,33 @@ _SENSITIVE_ENV_PREFIXES: tuple[str, ...] = (
     "GCP_",
     "GOOGLE_APPLICATION_",
     "GITHUB_",
+    "GH_",
     "GITLAB_",
     "OPENAI_",
     "ANTHROPIC_",
     "GEMINI_",
-    "DATABASE_URL",
-    "PGPASSWORD",
+    "STRIPE_",
+    "SLACK_",
+    "TWILIO_",
+    "SENDGRID_",
+    "SENTRY_",
+    "NPM_",
+    "PYPI_",
+    "DATABASE_",
+    "DB_",
+    "PG",
+    "MYSQL_",
+    "REDIS_",
+    "MONGO_",
+    "SSH_",
+    "KUBE",
+    "DOCKER_",
 )
 
 
 def _is_sensitive_env_var(name: str) -> bool:
     upper = name.upper()
-    if upper in {"PATHEXT", "KEYSTORE"}:
+    if upper in _SAFE_ENV_ALLOWLIST or upper.startswith("LC_"):
         return False
     if any(upper.startswith(p) for p in _SENSITIVE_ENV_PREFIXES):
         return True
@@ -276,7 +382,7 @@ def _select_tests_for_mutant(
             continue
         file_level.add(lnk.test_file)
         if lnk.symbol_name == func_name:
-            node_id = _to_pytest_node_id(lnk.test_file, lnk.test_name)
+            node_id = to_pytest_node_id(lnk.test_file, lnk.test_name)
             if node_id not in exact_nodes:
                 exact_nodes.append(node_id)
 
@@ -285,13 +391,6 @@ def _select_tests_for_mutant(
     if file_level:
         return sorted(file_level)
     return sorted(all_test_files)
-
-
-def _to_pytest_node_id(test_file: str, test_qualname: str) -> str:
-    if "." in test_qualname:
-        cls_name, fn_name = test_qualname.split(".", 1)
-        return f"{test_file}::{cls_name}::{fn_name}"
-    return f"{test_file}::{test_qualname}"
 
 
 def _build_pytest_harness_cmd(
@@ -315,6 +414,101 @@ def _build_pytest_harness_cmd(
     ]
 
 
+def _win_job_handle_create() -> tuple[ctypes.WinDLL | None, int | None]:
+    """Create a Windows Job Object to track and terminate descendant processes."""
+    if os.name != "nt":
+        return None, None
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.AssignProcessToJobObject.restype = wintypes.BOOL
+        k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k32.TerminateJobObject.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        job = k32.CreateJobObjectW(None, None)
+        return k32, job if job else None
+    except Exception:
+        return None, None
+
+
+def _run_pytest_subprocess(
+    cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    outer_cap: float,
+) -> tuple[int, str, str, bool]:
+    """Execute pytest subprocess and clean up any spawned child process tree on exit/timeout."""
+    k32, job = _win_job_handle_create()
+    popen_kwargs: dict[str, object] = {
+        "cwd": cwd,
+        "env": env,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(cmd, **popen_kwargs)  # type: ignore[call-overload]
+    if k32 is not None and job is not None:
+        try:
+            k32.AssignProcessToJobObject(job, int(proc._handle))
+        except Exception:
+            pass
+
+    timed_out = False
+    stdout = ""
+    stderr = ""
+    try:
+        stdout, stderr = proc.communicate(timeout=outer_cap)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        if os.name == "nt":
+            if k32 is not None and job is not None:
+                try:
+                    k32.TerminateJobObject(job, _TIMEOUT_EXIT_CODE)
+                except Exception:
+                    pass
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+        try:
+            stdout, stderr = proc.communicate(timeout=5.0)
+        except Exception:
+            stdout, stderr = "", ""
+    finally:
+        # Ensure any descendant processes spawned by tests (e.g. after os._exit(124)) are terminated.
+        if os.name == "nt":
+            if k32 is not None and job is not None:
+                try:
+                    k32.TerminateJobObject(job, 1)
+                except Exception:
+                    pass
+                try:
+                    k32.CloseHandle(job)
+                except Exception:
+                    pass
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    rc = proc.returncode if proc.returncode is not None else 0
+    return rc if not timed_out else _TIMEOUT_EXIT_CODE, stdout, stderr, timed_out
+
+
 def _run_pytest(
     cwd: Path,
     targets: list[str],
@@ -329,24 +523,17 @@ def _run_pytest(
         extra_flags=("--tb=short",),
     )
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=cwd,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=cap,
-        )
-    except subprocess.TimeoutExpired:
-        return False, f"Baseline pytest exceeded infrastructure+execution cap ({cap:.1f}s)"
+        rc, stdout, stderr, timed_out = _run_pytest_subprocess(cmd, cwd=cwd, env=env, outer_cap=cap)
     except OSError as exc:
         return False, f"Failed to start pytest: {exc}"
 
-    if proc.returncode == 0:
+    if timed_out:
+        return False, f"Baseline pytest exceeded infrastructure+execution cap ({cap:.1f}s)"
+    if rc == 0:
         return True, ""
-    if proc.returncode == _TIMEOUT_EXIT_CODE:
+    if rc == _TIMEOUT_EXIT_CODE:
         return False, f"Baseline pytest test execution timed out after {timeout_sec:.1f}s"
-    output = (proc.stdout + "\n" + proc.stderr).strip()
+    output = (stdout + "\n" + stderr).strip()
     return False, _truncate_output(output, 400)
 
 
@@ -364,31 +551,24 @@ def _execute_mutant_pytest(
         extra_flags=("-x", "--tb=line"),
     )
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=cwd,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=cap,
-        )
-    except subprocess.TimeoutExpired:
-        return MutantStatus.TIMEOUT, f"Execution exceeded infrastructure+test cap ({cap:.1f}s)."
+        rc, stdout, stderr, timed_out = _run_pytest_subprocess(cmd, cwd=cwd, env=env, outer_cap=cap)
     except OSError as exc:
         return MutantStatus.ERROR, f"Subprocess error: {exc}"
 
-    if proc.returncode == 0:
+    if timed_out:
+        return MutantStatus.TIMEOUT, f"Execution exceeded infrastructure+test cap ({cap:.1f}s)."
+    if rc == 0:
         return MutantStatus.SURVIVED, "All executed tests passed against mutant."
-    if proc.returncode == 1:
-        summary = _truncate_output((proc.stdout or proc.stderr).strip(), 220)
+    if rc == 1:
+        summary = _truncate_output((stdout or stderr).strip(), 220)
         return MutantStatus.KILLED, summary
-    if proc.returncode == _TIMEOUT_EXIT_CODE:
+    if rc == _TIMEOUT_EXIT_CODE:
         return MutantStatus.TIMEOUT, f"Execution timed out after {timeout_sec:.1f}s (likely infinite loop)."
-    if proc.returncode == 5:
+    if rc == 5:
         return MutantStatus.SKIPPED, "No tests collected for target selection."
 
-    detail = _truncate_output((proc.stderr or proc.stdout).strip(), 240)
-    return MutantStatus.ERROR, f"pytest exited with code {proc.returncode}: {detail}"
+    detail = _truncate_output((stderr or stdout).strip(), 240)
+    return MutantStatus.ERROR, f"pytest exited with code {rc}: {detail}"
 
 
 def _truncate_output(text: str, limit: int) -> str:

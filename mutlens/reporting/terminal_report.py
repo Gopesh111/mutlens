@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from mutlens import __version__
 from mutlens.models import AnalysisReport, MutantStatus, Severity
 
 
@@ -11,7 +12,7 @@ def format_terminal(report: AnalysisReport, verbose: bool = False) -> str:
     summary = report.summary_dict()
 
     lines.append("=" * 72)
-    lines.append(f"MutLens v0.1.0 | mode={report.mode} | target={report.root_path}")
+    lines.append(f"MutLens v{__version__} | mode={report.mode} | target={report.root_path}")
     if report.diff_ref:
         lines.append(f"Git diff scope: {report.diff_ref}")
     lines.append("=" * 72)
@@ -31,12 +32,19 @@ def format_terminal(report: AnalysisReport, verbose: bool = False) -> str:
         mut_counts = summary["mutants_by_status"]
         kr = summary["mutation_kill_rate_pct"]
         kr_str = f"{kr:.1f}%" if kr is not None else "n/a"
+        inc = summary["inconclusive_mutants_total"]
+        base_str = (
+            "passed"
+            if report.baseline_passed is True
+            else ("FAILED" if report.baseline_passed is False else "n/a")
+        )
         lines.append(
-            f"Mutations: {summary['mutants_total']} total | "
+            f"Baseline tests: {base_str} | Mutations: {summary['mutants_total']} total | "
             f"killed={mut_counts[MutantStatus.KILLED.value]}, "
             f"survived={mut_counts[MutantStatus.SURVIVED.value]}, "
-            f"timeout={mut_counts[MutantStatus.TIMEOUT.value]}, "
-            f"error={mut_counts[MutantStatus.ERROR.value]} | "
+            f"inconclusive={inc} (timeout={mut_counts[MutantStatus.TIMEOUT.value]}, "
+            f"error={mut_counts[MutantStatus.ERROR.value]}, "
+            f"skipped={mut_counts[MutantStatus.SKIPPED.value]}) | "
             f"kill rate={kr_str}"
         )
 
@@ -70,17 +78,46 @@ def format_terminal(report: AnalysisReport, verbose: bool = False) -> str:
 
     if report.attributions:
         lines.append("")
-        lines.append("[Surviving Mutant Attribution (Suspected Root Causes)]")
+        lines.append("[Surviving Mutant Attribution (Correlated Suspects, Not Causal Proof)]")
         for attr in report.attributions:
             lines.append(
-                f"  [{attr.confidence.value.upper():6s} CONFIDENCE] "
+                f"  [{attr.confidence.value.upper():6s} CONFIDENCE | {attr.evidence_kind}] "
                 f"{attr.source_file}:{attr.line} ({attr.func_name}) [{attr.operator}] "
                 f"-> {attr.suspected_category}"
             )
             lines.append(f"           Mutation: {attr.mutation_description}")
             lines.append(f"           Diagnosis: {attr.summary}")
+            if attr.next_step:
+                lines.append(f"           Next: {attr.next_step}")
             for ev in attr.evidence[:4]:
                 lines.append(f"           - {ev}")
+
+    if report.baseline_comparison:
+        cmp = report.baseline_comparison
+        lines.append("")
+        lines.append("[Baseline Comparison]")
+        delta = cmp.get("kill_rate_delta_pct")
+        delta_str = f"{delta:+.1f}%" if isinstance(delta, (int, float)) else "n/a"
+        s_delta = cmp.get("static_findings_delta")
+        h_delta = cmp.get("high_findings_delta")
+        s_delta_str = f"{s_delta:+d}" if isinstance(s_delta, int) and not isinstance(s_delta, bool) else "n/a"
+        h_delta_str = f"{h_delta:+d}" if isinstance(h_delta, int) and not isinstance(h_delta, bool) else "n/a"
+        lines.append(
+            f"  Kill rate: baseline={cmp.get('baseline_kill_rate_pct')} -> "
+            f"current={cmp.get('current_kill_rate_pct')} (delta={delta_str}) | "
+            f"static delta={s_delta_str}, "
+            f"high delta={h_delta_str}"
+        )
+        if cmp.get("normalization_note"):
+            lines.append(f"  Note: {cmp['normalization_note']}")
+
+    if report.policy_checks:
+        lines.append("")
+        lines.append("[Policy Checks]")
+        for chk in report.policy_checks:
+            lines.append(
+                f"  [{chk.status.upper():12s}] {chk.name} ({chk.scope}) - {chk.reason}"
+            )
 
     if report.notes:
         lines.append("")

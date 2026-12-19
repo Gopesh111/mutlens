@@ -1,8 +1,8 @@
 # MutLens
 
-**AST test-theater detector and diff-scoped mutation auditor for Python `pytest` suites.**
+**Catch passing tests that verify nothing—before a bug does.**
 
-MutLens catches tests that pass without actually verifying behavior—such as self-mocked units, mock-only assertions, echo tautologies, existence-only checks, and swallowed exceptions—and correlates surviving AST mutants back to those test weaknesses with explicit **High / Medium / Low** confidence.
+`MutLens` is a zero-API-key Python CLI for auditing `pytest` suites. It combines AST test-theater detection (`TS001`–`TS010`) with diff-scoped mutation testing (`ROR`, `BCR`, `AOR`, `CBR`, `RVR`, `ESR`) in an isolated temporary copy of your repo, then correlates surviving mutants back to weak assertions, status-only API checks, swallowed exceptions, or over-mocked collaborators with calibrated **High / Medium / Low** confidence.
 
 ---
 
@@ -14,9 +14,10 @@ AI coding assistants and rushed PRs often produce **all-green test suites with h
 2. **Mutation testers** (`mutmut`, `pytest-leela`, `irradiate`, `pytestmut`) report *which* mutants survived, but leave engineers to hunt down whether a survivor came from a missing boundary case or from mock theater.
 
 **MutLens bridges both layers** in one deterministic, zero-API-key Python tool:
-- Runs **static AST test-theater analysis** (`TS001`–`TS008`).
-- Maps test functions to source modules/symbols and executes **conservative, targeted AST mutations** (`ROR`, `BCR`, `AOR`, `CBR`, `RVR`, `ESR`) in an isolated temporary directory copy.
-- Attributes each **surviving mutant** to suspected root causes with an evidence trail and calibrated confidence (`high`, `medium`, `low`).
+- Runs **static AST test-theater analysis** (`TS001`–`TS010`).
+- Maps test functions to source modules, re-exports, and static call chains, then executes **conservative AST mutations** (`ROR`, `BCR`, `AOR`, `CBR`, `RVR`, `ESR`) in an isolated temporary directory copy.
+- Attributes each **surviving mutant** to suspected root causes with an evidence trail, explicit `Next:` investigation hint, and calibrated confidence (`high`, `medium`, `low`).
+- Evaluates responsible CI gates (`--fail-on`, `--min-kill-rate` excluding timeouts from kills, `--max-inconclusive`, `--baseline`, and module-scoped `[[tool.mutlens.policies]]`).
 
 ---
 
@@ -28,22 +29,22 @@ AI coding assistants and rushed PRs often produce **all-green test suites with h
    +---------+---------+
    |                   |
    v                   v
-Source Indexer    Static Test-Theater Engine (TS001-TS008)
-(AST modules &    (assertions, mocks, swallowed exceptions)
- symbol spans)         |
-   |                   |
-   +---------+---------+
-             |
-             v
-  Source-to-Test Linker (imports, calls, mock targets, naming)
-             |
-             v
+   Source Indexer    Static Test-Theater Engine (TS001-TS010)
+(AST modules, calls  (assertions, status checks, mocks, exceptions)
+ & re-exports)                 |
+   |                           |
+   +-------------+-------------+
+                 |
+                 v
+  Source-to-Test Linker (direct_call, transitive_call, module_import, mock target)
+                 |
+                 v
   Isolated Temp-Dir Mutation Runner (ROR, BCR, AOR, CBR, RVR, ESR)
    - Never modifies user files
-   - Baseline green gate + per-mutant pytest + timeout
-             |
-             v
-  Evidence-Based Attribution Engine (High / Medium / Low confidence)
+   - Baseline green gate + execution-only timeout hook
+                 |
+                 v
+  Evidence-Based Attribution & Policy Engine (High / Medium / Low; module gates)
              |
              v
   Terminal | JSON | Markdown | SARIF 2.1.0
@@ -91,11 +92,11 @@ python -m mutlens analyze examples/sample_project --verbose --max-mutants 50
 
 ```text
 ========================================================================
-MutLens v0.1.0 | mode=full | target=./examples/sample_project
+MutLens v0.2.0 | mode=full | target=./examples/sample_project
 ========================================================================
 Scanned: 1 test file(s), 8 test function(s), 2 source file(s)
 Static test-theater findings: 5 (high=2, medium=3, low=0)
-Mutations: 40 total | killed=18, survived=22, timeout=0, error=0 | kill rate=45.0%
+Baseline tests: passed | Mutations: 40 total | killed=18, survived=22, inconclusive=0 (timeout=0, error=0, skipped=0) | kill rate=45.0%
 
 [Static Test-Theater Findings]
   [HIGH  ] TS005 (tautological-assertion) tests/test_billing.py:37 in test_normalize_coupon_code
@@ -109,7 +110,7 @@ Mutations: 40 total | killed=18, survived=22, timeout=0, error=0 | kill rate=45.
   [MEDIUM] TS006 (mock-only-verification) tests/test_billing.py:47 in test_dispatch_receipt
            Test `test_dispatch_receipt` only verifies mock call expectations without asserting any return value, state change, or exception.
 
-[Surviving Mutant Attribution (Suspected Root Causes)]
+[Surviving Mutant Attribution (Correlated Suspects, Not Causal Proof)]
   [HIGH   CONFIDENCE] commerce/billing.py:41 (_compute_tier_rate) [RVR] -> self_target_or_internal_mocking
            Mutation: Replaced `return 0.0` with `return None`
            Diagnosis: Suspected self target or internal mocking in `test_apply_loyalty_discount` (TS007) allowed `RVR` mutant to survive.
@@ -128,6 +129,25 @@ Notice that `test_fetch_exchange_rate_external_boundary` (which mocks `urllib.re
 
 ---
 
+## What Changed in v0.2.0 (Built from Developer Feedback)
+
+MutLens `v0.2.0` addresses four failure modes surfaced in real `pytest` review discussions:
+
+1. **Green runs vs. fault detection:** Passing tests prove execution, not bug detection. `v0.2.0` no longer counts `TIMEOUT` mutants as killed in `mutation_kill_rate_pct` (nor excludes `ERROR`/`SKIPPED` from non-empty denominators to inflate scores), reports `inconclusive` counts explicitly, and attaches `next_step` investigation guidance to every survivor.
+2. **Status-only API assertions (`TS009`):** A test checking only `assert resp.status_code == 200` stays green when payload math breaks. `TS009` flags HTTP 2xx status-only assertions contextually (exempting health/probe tests, `4xx`/`5xx` error checks, and tests asserting payload fields) and correlates surviving domain mutants (`status_only_assertion`).
+3. **Excessive internal mocking (`TS007` + `TS010`):** Patching re-exported helpers or chaining multiple internal mocks bypasses business logic while tests remain green. MutLens resolves local re-exports (`shop.api.compute_total -> shop.billing.compute_total`) and static AST call chains up to 3 hops—preserving external I/O mocks (`requests`, `urllib`, DBs, etc.) and marking static call chains as *structural heuristics, not runtime execution proof*.
+4. **Responsible CI gates & hardening (`mutlens/policy.py`):** Added module-scoped policies (`[[tool.mutlens.policies]]`), `--baseline` delta comparison (including historical `v0.1.0` normalization/rejection and strict handling of invalid/missing baselines), `--max-inconclusive`, lazy AST mutant materialization, and hardened temp-copy/process-tree cleanup.
+
+**Reproducible feedback demo (`examples/billing_policy_demo`):**
+
+```bash
+python -m mutlens analyze examples/billing_policy_demo --max-mutants 25
+```
+
+This demo combines a status-only endpoint test (`TS009`), an over-mocked 2-collaborator chain (`TS010` + `TS007`), and a strict `billing/` policy gate (`min_kill_rate = 85.0`, `fail_on = "medium"`, `max_inconclusive = 0`). **Note:** A high mutation kill rate is an additional quality signal, not a substitute for domain validation, integration tests, security review, or correctness proofs.
+
+---
+
 ## CLI Usage & CI Integration
 
 ```bash
@@ -139,8 +159,11 @@ mutlens analyze . --format sarif --output mutlens.sarif
 mutlens analyze . --format markdown --output mutlens-report.md
 mutlens analyze . --format json --output mutlens-report.json
 
-# Fail CI on high-severity findings or low mutation kill rate
-mutlens analyze . --fail-on high --min-kill-rate 75
+# Fail CI on high-severity findings, low kill rate, or any inconclusive mutants
+mutlens analyze . --fail-on high --min-kill-rate 75 --max-inconclusive 0
+
+# Compare against a committed baseline JSON report and disallow >5% kill-rate drop
+mutlens analyze . --baseline baseline-report.json --max-kill-rate-drop 5
 
 # Forward sensitive host environment variables only when explicitly needed
 mutlens analyze . --inherit-env
@@ -148,14 +171,23 @@ mutlens analyze . --inherit-env
 
 ### Configuration & Suppressions
 
-Configure defaults in `pyproject.toml`:
+Configure defaults and module-specific critical policies in `pyproject.toml`:
 
 ```toml
 [tool.mutlens]
 ignore_rules = ["TS003"]
 max_mutants = 60
 timeout_sec = 20.0
+max_inconclusive = 0
 boundary_mock_prefixes = ["my_org.external_sdk"]
+
+# Optional stricter policy for critical modules (threshold is project-specific)
+[[tool.mutlens.policies]]
+name = "critical-billing"
+paths = ["billing/"]
+min_kill_rate = 85.0
+fail_on = "medium"
+max_inconclusive = 0
 ```
 
 Suppress a specific line or test inline:
@@ -179,8 +211,10 @@ def test_pure_void_callback():  # mutlens: ignore=TS006
 | `TS004` | `uncalled-mock-assertion` | High | `mock.assert_called_once` missing trailing `()`. |
 | `TS005` | `tautological-assertion` | High | `assert x == x` or local echo `expected = fn(a); assert fn(a) == expected`. |
 | `TS006` | `mock-only-verification` | Medium | Tests verifying only mock calls with zero state/return/exception assertions. |
-| `TS007` | `self-target-mocking` | High / Medium | Patching the exercised project unit or an internal helper rather than an external boundary. |
+| `TS007` | `self-target-mocking` / `internal-collaborator-mocking` | High / Medium | Patching the exercised unit, a re-exported symbol, or a callee along its static call chain rather than an external boundary. |
 | `TS008` | `swallowed-exception` | High | `except:` or `except Exception:` blocks that swallow errors without failing or re-raising. |
+| `TS009` | `status-only-assertion` | Low | Tests checking only HTTP 2xx status (`resp.status_code == 200`, `resp.ok`) without payload/state assertions (exempts health probes and 4xx/5xx tests). |
+| `TS010` | `excessive-internal-mocking` | High / Medium | Patching `>= 2` project-internal units in one test, or pairing internal mocks with zero strong value assertions (external I/O mocks excluded). |
 
 ---
 
@@ -213,7 +247,7 @@ When a mutant survives, MutLens checks mapped tests for semantically compatible 
 
 | Capability | `pytest-tidy` | `mutmut` | `pytest-leela` | `irradiate` | **MutLens** |
 |---|---|---|---|---|---|
-| Static AST test-smell linting | Yes (`PTD*` syntax/mock smells) | No | No | No | Yes (`TS001`–`TS008`) |
+| Static AST test-smell linting | Yes (`PTD*` syntax/mock smells) | No | No | No | Yes (`TS001`–`TS010`) |
 | Self-target mock resolution (`TS007`) | No | No | No | No | **Yes** |
 | Call-echo tautology & mock-only rules (`TS005`, `TS006`) | No | No | No | No | **Yes** |
 | Mutation testing | No | Yes | Yes (import hooks, `--diff`) | Yes (Rust + `fork`, `--diff`) | Yes (isolated temp copy, `--diff`) |
@@ -235,13 +269,14 @@ python -m pytest tests/ -v
 
 ## Known Limitations & Security Boundary
 
-- **Temp-directory isolation is not a security sandbox:** MutLens copies the target repository to a temporary directory, preserves symlinks (`symlinks=True`) without dereferencing external files, and scrubs common secret-shaped environment variables (`*KEY*`, `*TOKEN*`, `*SECRET*`, `*PASSWORD*`, `AWS_*`, etc.) unless `--inherit-env` is passed. However, `pytest` still executes repository test/source code as the current OS user—run MutLens inside a container or VM if auditing untrusted third-party repositories.
-- **Correlation vs. causality:** MutLens reports *suspected root causes* with confidence levels (`high`, `medium`, `low`). When multiple tests exercise the same function, static smells represent evidence-backed suspects rather than formal proof.
-- **Direct-call test scoping & fixtures:** When tests call a function directly, MutLens scopes mutant execution to those mapped test node IDs for speed. Functions also exercised indirectly via `pytest` fixtures or wrapper classes (e.g., `HelpFormatter` calling `wrap_text`) may show surviving mutants under direct scoping.
-- **Intentional smoke & reflexivity tests:** Assertion-free "does-not-raise" smoke tests (`TS001`) and `__eq__` / `__hash__` / cache-identity tests (`TS005`, e.g. `assert obj == MyClass(x)`) can be suppressed with `# mutlens: ignore=TS001` or `# mutlens: ignore=TS005`.
+- **Temp-directory isolation is not a security sandbox:** MutLens copies the target repository to a temporary directory, excludes `.env` / `.env.*` (except example templates), private key/credential files (`*.pem`, `*.key`, `id_rsa*`, `.aws`, `.ssh`, `.npmrc`, etc.), and symlinks whose targets resolve outside the repository root, terminates spawned child process trees on subprocess timeout/exit (via Windows Job Objects or POSIX process groups), and scrubs common secret-shaped host environment variables (`*KEY*`, `*TOKEN*`, `*SECRET*`, `*PASSWORD*`, `*WEBHOOK*`, `*COOKIE*`, `*SESSION*`, `AWS_*`, `STRIPE_*`, `SLACK_*`, etc.) unless `--inherit-env` is passed. Remaining threat model: `pytest` still executes repository source, test, and `conftest.py` code with the current OS user's permissions, host network access, and host filesystem read/write permissions outside the temp folder—run MutLens inside a container or disposable VM when auditing untrusted third-party repositories.
+- **Correlation vs. causality & static call-chain limits:** MutLens reports *suspected root causes* with confidence levels (`high`, `medium`, `low`) and epistemic labels (`structural_pattern`, `heuristic_inference`, `uncertain`). Static AST call chains show syntactic call sites, **not proof of runtime execution**; dynamic dispatch (`getattr`), FastAPI `Depends(...)` / `dependency_overrides`, or fixture-injected mocks cannot be resolved statically with certainty.
+- **No universal kill-rate threshold:** `mutation_kill_rate_pct` never counts `TIMEOUT`, `ERROR`, or `SKIPPED` mutants as killed (once at least one mutant executes, timeouts, errors, and uncollected skips stay in the denominator; if all mutants fail or are skipped, kill rate is `None`). Mutation score is an engineering signal alongside code review, integration tests, and domain validation—not a guarantee of correctness in safety-critical systems like medical billing.
+- **Indirect fixture scoping:** When tests exercise functions indirectly via fixtures or dynamic wrappers without static call edges, MutLens marks unlinked survivors as `uncertain` (`uncovered_function_or_indirect_call`).
+- **Intentional smoke, status, & reflexivity tests:** Assertion-free smoke tests (`TS001`), intentional status-only checks (`TS009`), and reflexivity tests (`TS005`, e.g. `assert obj == MyClass(x)`) can be suppressed with `# mutlens: ignore=...`.
 - **Equivalent mutants:** Conservative operators reduce equivalent mutants, but upstream invariants (for example, `order_total` already guaranteed non-zero) can still produce `low`-confidence survivors.
 - **Subprocess mutation overhead:** Isolated `pytest` subprocess execution runs safely across Windows, Linux, and macOS without modifying source files, at the cost of per-mutant process startup time; use `--diff` and `--max-mutants` on large repositories.
-- **Supported Python versions:** Tested on Python 3.11 (configured for 3.11–3.13; uses stdlib `tomllib` and `ast.unparse`).
+- **Validation & Python support:** Local `pytest` suite (`42` unit and CLI integration tests) passes on Python `3.11.6` (Windows). GitHub Actions CI (`3.11`–`3.13` on `ubuntu-latest`) and external real-world repository validation (`httpx`, `pluggy`, `flask`) remain pending execution before tagging `v0.2.0`.
 
 ---
 
@@ -249,7 +284,7 @@ python -m pytest tests/ -v
 
 - Optional pytest plugin / in-process worker pool for faster POSIX execution while keeping Windows subprocess safety.
 - Expanded external boundary presets (FastAPI `TestClient`, SQLAlchemy session fixtures, Celery).
-- Transitive intra-module callee discovery for deeper helper-to-test mapping.
+- Runtime call-coverage correlation (`trace` / `sys.monitoring`) as an opt-in supplement for dynamic DI tests.
 - `pre-commit` hook definition for fast `--static-only` checks on staged test edits.
 
 ---

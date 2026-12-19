@@ -107,7 +107,7 @@ Before designing `mutlens`, existing tools in the Python testing ecosystem were 
 
 ---
 
-## 4. Detection Rules (`TS001`–`TS008`)
+## 4. Detection Rules (`TS001`–`TS010`)
 
 | Rule ID | Name | Severity | Core Heuristic |
 |---|---|---|---|
@@ -119,6 +119,8 @@ Before designing `mutlens`, existing tools in the Python testing ecosystem were 
 | `TS006` | Mock-only verification | Medium | Test performs `mock.assert_called*` / `.call_count` / `.called` checks without any assertion on returned values, mutated state, or raised exceptions. |
 | `TS007` | Self-target / internal-unit mocking | High | Test patches (`@patch`, `with patch`, `mocker.patch`, `monkeypatch.setattr`) a project function/method that it directly exercises or that lives in the same module under test, bypassing known external I/O boundaries (`requests`, `httpx`, `sqlite3`, `subprocess`, `open`, `datetime`, `os`, etc.). |
 | `TS008` | Swallowed exception in test | High | `try ... except:` / `except Exception:` / `except BaseException:` whose handler contains only `pass`, `...`, `continue`, `return`, or logging without re-raising or failing. |
+| `TS009` | Status-only API assertion | Low | Asserts only HTTP 2xx status (`resp.status_code == 200`, `resp.ok`) with zero payload/state assertions (exempts health probes and `4xx`/`5xx` checks). |
+| `TS010` | Excessive internal mocking | High / Medium | Patches `>= 2` internal project collaborators in one test or combines an internal patch with zero strong value assertions (external I/O mocks excluded). |
 
 **Rule Suppression:** Supports inline `# mutlens: ignore=TS003,TS007` on the test `def`/decorator line or offending statement line, as well as `--ignore TS003` CLI / `[tool.mutlens]` config in `pyproject.toml`.
 
@@ -141,12 +143,13 @@ Before designing `mutlens`, existing tools in the Python testing ecosystem were 
 
 Rather than pretending static analysis *proves* causality, `mutlens` assigns **suspected root causes** with explicit confidence levels based on three orthogonal checks:
 
-1. **Linkage Strength:** Did test `T` directly call `M.func_name` (`direct_call`), import `M.module` (`module_import`), or match by naming (`name_match`)?
+1. **Linkage Strength:** Did test `T` directly call `M.func_name` (`direct_call`), reach it via static AST call edges up to 3 hops (`transitive_call`), import `M.module` (`module_import`), or match by naming (`name_match`)? Static call chains are treated strictly as structural heuristics, not proof of runtime execution.
 2. **Semantic Compatibility:** Could finding `F` logically hide mutant operator `M.operator`?
    - Example: `RVR` (`return None`) *would* be caught by `assert res is not None` (`TS003`), so `TS003` is **not** a plausible cause for `RVR` surviving. Conversely, `ROR`, `AOR`, `BCR`, and `CBR` *do* pass `assert res is not None`, making `TS003` a strong semantic match!
-   - `TS007` (self-target mocking) prevents the real function body from executing, so it is semantically compatible with *all* operators inside the mocked target.
+   - `TS007` / `TS010` (self-target or excessive internal mocking) prevent the real function body or collaborators from executing, so they are semantically compatible with *all* operators inside the mocked targets.
+   - `TS009` (status-only HTTP assertions) passes arithmetic/branch mutations inside endpoints unless status handling breaks.
    - `TS008` (swallowed exception) specifically hides `ESR` (`raise` removal) and any error-triggering mutant.
-3. **Test Isolation:** Is `T` the *sole* mapped test exercising `M.func_name` (or do *all* mapped tests have theater findings), vs. multiple clean tests?
+3. **Test Isolation & Policy Layer (`mutlens/policy.py`):** Evaluates global, module-scoped (`[[tool.mutlens.policies]]`), `--max-inconclusive`, and `--baseline` delta gates without counting `TIMEOUT` mutants as killed.
 
 **Confidence Tiers:**
 * **`high`:** Direct target overlap (`TS007` patching `M`'s exact symbol/module, or `ESR` + `TS008`), OR sole mapped test has `TS001`/`TS002`/`TS006` and semantically matches `M`.
@@ -176,7 +179,7 @@ mutlens analyze . --format sarif --output mutlens.sarif --fail-on high --min-kil
 ## 8. Performance, Security & Known Limitations
 
 * **Performance:** Static analysis runs in milliseconds via `ast`. Mutation execution bounds cost via `--diff`, `--max-mutants`, targeted `pytest` node/file selection (running only mapped tests for each mutant), `--rootdir=.` scoping, and per-mutant execution timeouts (`--timeout 20`) enforced during `pytest_runtestloop` so interpreter startup and test collection latency do not consume mutant execution budget.
-* **Security:** Never executes `eval()` on user code directly inside the `mutlens` process; all test runs happen in an isolated temporary directory copy (`symlinks=True`, path-containment check on target writes, secret-named host environment variables scrubbed unless `--inherit-env` is specified) via `subprocess.run` with `shell=False` and explicit timeouts. Note: this provides filesystem/process isolation, **not** an OS security sandbox—untrusted third-party repositories should still be audited inside a container or VM.
+* **Security & Threat Model:** Never executes `eval()` on user code directly inside the `mutlens` process; all test runs happen in an isolated temporary directory copy excluding `.env.*` (except example templates), private key/credential files (`*.pem`, `*.key`, `id_rsa*`, `.ssh`, `.aws`, etc.), and symlinks resolving outside the repository root, with path-containment checks on target writes, expanded host secret env-var scrubbing (unless `--inherit-env`), and process-tree termination on timeout/exit (`TerminateJobObject` on Windows / `os.killpg` on POSIX) via `subprocess.Popen` (`shell=False`). Remaining threat model: repository code and `pytest` plugins still execute with local OS user privileges, network access, and host filesystem access—untrusted third-party repositories must be audited inside a container or VM.
 * **Known Limitations (Documented Upfront):**
   1. Dynamic/metaprogrammed dispatch (`getattr`, dynamic `importlib`, complex pytest fixture factories returning wrapped callables) may produce incomplete static source-to-test links (falling back to module-level or file-level mapping).
   2. External boundary mocks configured via custom project-specific wrappers require allowlisting if they live inside project packages.

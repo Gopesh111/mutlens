@@ -16,3 +16,4 @@ venv/
 scratch/
 mutlens-report.*
 *.sarif
+linkedin-carousel/

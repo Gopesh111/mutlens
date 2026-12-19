@@ -76,6 +76,17 @@ DEFAULT_BOUNDARY_MOCK_PREFIXES: tuple[str, ...] = (
 )
 
 
+@dataclass(frozen=True)
+class ModulePolicy:
+    """Optional stricter quality-gate policy scoped to selected repository paths."""
+
+    name: str
+    paths: tuple[str, ...]
+    min_kill_rate: float | None = None
+    fail_on: str | None = None
+    max_inconclusive: int | None = None
+
+
 @dataclass
 class MutLensConfig:
     """Runtime configuration resolved from pyproject.toml and CLI arguments."""
@@ -91,6 +102,10 @@ class MutLensConfig:
     test_paths: list[str] = field(default_factory=list)
     fail_on: str | None = None  # "high" | "medium" | "low"
     min_kill_rate: float | None = None
+    max_inconclusive: int | None = None
+    baseline_path: str | None = None
+    max_kill_rate_drop: float | None = None
+    module_policies: list[ModulePolicy] = field(default_factory=list)
     inherit_env: bool = False
 
 
@@ -124,6 +139,12 @@ def load_config(root: Path) -> MutLensConfig:
         cfg.timeout_sec = float(section["timeout_sec"])
     if isinstance(section.get("min_kill_rate"), (int, float)):
         cfg.min_kill_rate = float(section["min_kill_rate"])
+    if isinstance(section.get("max_inconclusive"), int) and section["max_inconclusive"] >= 0:
+        cfg.max_inconclusive = section["max_inconclusive"]
+    if isinstance(section.get("max_kill_rate_drop"), (int, float)) and section["max_kill_rate_drop"] >= 0:
+        cfg.max_kill_rate_drop = float(section["max_kill_rate_drop"])
+    if isinstance(section.get("baseline_path"), str):
+        cfg.baseline_path = section["baseline_path"]
     if isinstance(section.get("fail_on"), str):
         cfg.fail_on = section["fail_on"].lower()
     if isinstance(section.get("source_paths"), list):
@@ -131,4 +152,45 @@ def load_config(root: Path) -> MutLensConfig:
     if isinstance(section.get("test_paths"), list):
         cfg.test_paths = [str(p) for p in section["test_paths"]]
 
+    cfg.module_policies = _parse_module_policies(section.get("policies"))
     return cfg
+
+
+def _parse_module_policies(raw: object) -> list[ModulePolicy]:
+    policies: list[ModulePolicy] = []
+    if isinstance(raw, list):
+        for idx, item in enumerate(raw, start=1):
+            if isinstance(item, dict):
+                pol = _build_module_policy(str(item.get("name") or f"policy_{idx}"), item)
+                if pol is not None:
+                    policies.append(pol)
+    elif isinstance(raw, dict):
+        for name, item in raw.items():
+            if isinstance(item, dict):
+                pol = _build_module_policy(str(name), item)
+                if pol is not None:
+                    policies.append(pol)
+    return policies
+
+
+def _build_module_policy(name: str, item: dict[str, object]) -> ModulePolicy | None:
+    raw_paths = item.get("paths")
+    if not isinstance(raw_paths, list):
+        return None
+    paths = tuple(str(p).strip().replace("\\", "/") for p in raw_paths if str(p).strip())
+    if not paths:
+        return None
+    min_kr = float(item["min_kill_rate"]) if isinstance(item.get("min_kill_rate"), (int, float)) else None
+    fail_on = str(item["fail_on"]).lower() if isinstance(item.get("fail_on"), str) else None
+    max_inc = (
+        int(item["max_inconclusive"])
+        if isinstance(item.get("max_inconclusive"), int) and item["max_inconclusive"] >= 0
+        else None
+    )
+    return ModulePolicy(
+        name=name,
+        paths=paths,
+        min_kill_rate=min_kr,
+        fail_on=fail_on,
+        max_inconclusive=max_inc,
+    )

@@ -6,6 +6,16 @@ from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any
 
+from mutlens import __version__
+
+
+def to_pytest_node_id(test_file: str, test_qualname: str) -> str:
+    """Convert `(test_file, qualname)` to a pytest node ID (`file::cls::fn` or `file::fn`)."""
+    if "." in test_qualname:
+        cls_name, fn_name = test_qualname.split(".", 1)
+        return f"{test_file}::{cls_name}::{fn_name}"
+    return f"{test_file}::{test_qualname}"
+
 
 class Severity(str, Enum):
     """Severity level for a static finding."""
@@ -48,6 +58,7 @@ class StaticFinding:
     evidence: str
     remediation: str
     mock_targets: tuple[str, ...] = ()
+    evidence_kind: str = "structural_pattern"  # confirmed_observation | structural_pattern | heuristic_inference | uncertain
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize finding into JSON-compatible dict."""
@@ -156,6 +167,8 @@ class Attribution:
     evidence: tuple[str, ...]
     related_findings: tuple[StaticFinding, ...] = ()
     related_tests: tuple[str, ...] = ()
+    evidence_kind: str = "heuristic_inference"  # confirmed_observation | structural_pattern | heuristic_inference | uncertain
+    next_step: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -167,11 +180,50 @@ class Attribution:
             "mutation_description": self.mutation_description,
             "suspected_category": self.suspected_category,
             "confidence": self.confidence.value,
+            "evidence_kind": self.evidence_kind,
             "summary": self.summary,
+            "next_step": self.next_step,
             "evidence": list(self.evidence),
             "related_tests": list(self.related_tests),
             "related_findings": [f.to_dict() for f in self.related_findings],
         }
+
+
+@dataclass(frozen=True)
+class PolicyCheck:
+    """Machine-readable CI quality-gate evaluation result."""
+
+    name: str
+    scope: str
+    status: str  # "passed" | "failed" | "inconclusive"
+    reason: str
+    actual: str | float | int | None = None
+    threshold: str | float | int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def compute_kill_rate(mutants: list[MutantResult] | tuple[MutantResult, ...]) -> tuple[float | None, int, int]:
+    """
+    Compute `(kill_rate_pct, denominator_count, inconclusive_count)`.
+
+    Returns `kill_rate_pct=None` when no mutant actually executed (`KILLED`,
+    `SURVIVED`, or `TIMEOUT` == 0). Once at least one mutant executes, `TIMEOUT`,
+    `ERROR`, and `SKIPPED` all remain non-killed in the denominator so errors
+    and uncollected skips never inflate the kill rate.
+    """
+    executed = sum(
+        1 for m in mutants if m.status in (MutantStatus.KILLED, MutantStatus.SURVIVED, MutantStatus.TIMEOUT)
+    )
+    inconclusive = sum(
+        1 for m in mutants if m.status in (MutantStatus.TIMEOUT, MutantStatus.ERROR, MutantStatus.SKIPPED)
+    )
+    if executed == 0:
+        return None, 0, inconclusive
+    killed = sum(1 for m in mutants if m.status == MutantStatus.KILLED)
+    total = len(mutants)
+    return round((killed / total) * 100.0, 2), total, inconclusive
 
 
 @dataclass
@@ -188,20 +240,30 @@ class AnalysisReport:
     links: list[SourceTestLink] = field(default_factory=list)
     mutant_results: list[MutantResult] = field(default_factory=list)
     attributions: list[Attribution] = field(default_factory=list)
+    policy_checks: list[PolicyCheck] = field(default_factory=list)
+    baseline_comparison: dict[str, Any] | None = None
     notes: list[str] = field(default_factory=list)
     baseline_passed: bool | None = None
     diff_ref: str | None = None
 
     @property
     def kill_rate(self) -> float | None:
-        """Percentage of executed (non-skipped, non-error) mutants that were killed."""
-        evaluated = [
-            m for m in self.mutant_results if m.status in (MutantStatus.KILLED, MutantStatus.SURVIVED, MutantStatus.TIMEOUT)
-        ]
-        if not evaluated:
-            return None
-        killed = sum(1 for m in evaluated if m.status in (MutantStatus.KILLED, MutantStatus.TIMEOUT))
-        return round((killed / len(evaluated)) * 100.0, 2)
+        """
+        Percentage of evaluated mutants killed by test failures.
+
+        Timeouts, errors, and skipped mutants are never counted as killed.
+        """
+        kr, _, _ = compute_kill_rate(self.mutant_results)
+        return kr
+
+    @property
+    def inconclusive_count(self) -> int:
+        """Count of mutants whose outcome could not confirm kill or survival."""
+        return sum(
+            1
+            for m in self.mutant_results
+            if m.status in (MutantStatus.TIMEOUT, MutantStatus.ERROR, MutantStatus.SKIPPED)
+        )
 
     def summary_dict(self) -> dict[str, Any]:
         """Compute aggregate summary metrics."""
@@ -219,6 +281,9 @@ class AnalysisReport:
         for a in self.attributions:
             attr_conf[a.confidence.value] += 1
 
+        inconclusive = self.inconclusive_count
+        conclusive = mut_counts[MutantStatus.KILLED.value] + mut_counts[MutantStatus.SURVIVED.value]
+
         return {
             "test_files_scanned": self.test_files_scanned,
             "test_functions_scanned": self.test_functions_scanned,
@@ -229,17 +294,22 @@ class AnalysisReport:
             "parse_issues_total": len(self.parse_issues),
             "mutants_total": len(self.mutant_results),
             "mutants_by_status": mut_counts,
+            "conclusive_mutants_total": conclusive,
+            "inconclusive_mutants_total": inconclusive,
             "mutation_kill_rate_pct": self.kill_rate,
             "attributions_total": len(self.attributions),
             "attributions_by_confidence": attr_conf,
             "baseline_passed": self.baseline_passed,
+            "policies_total": len(self.policy_checks),
+            "policies_failed": sum(1 for p in self.policy_checks if p.status == "failed"),
+            "policies_inconclusive": sum(1 for p in self.policy_checks if p.status == "inconclusive"),
         }
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize complete report into JSON-compatible dict."""
         return {
             "tool": "mutlens",
-            "version": "0.1.0",
+            "version": __version__,
             "root_path": self.root_path,
             "mode": self.mode,
             "diff_ref": self.diff_ref,
@@ -247,6 +317,8 @@ class AnalysisReport:
             "static_findings": [f.to_dict() for f in self.static_findings],
             "mutant_results": [m.to_dict() for m in self.mutant_results],
             "attributions": [a.to_dict() for a in self.attributions],
+            "policy_checks": [p.to_dict() for p in self.policy_checks],
+            "baseline_comparison": self.baseline_comparison,
             "parse_issues": [p.to_dict() for p in self.parse_issues],
             "notes": list(self.notes),
         }

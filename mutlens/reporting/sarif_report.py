@@ -51,9 +51,24 @@ _RULE_DEFINITIONS: list[dict[str, Any]] = [
         "shortDescription": {"text": "Broad except block swallows exceptions without failing or re-raising."},
     },
     {
+        "id": "TS009",
+        "name": "StatusOnlyAssertion",
+        "shortDescription": {"text": "Test asserts only HTTP success status without checking payload or state."},
+    },
+    {
+        "id": "TS010",
+        "name": "ExcessiveInternalMocking",
+        "shortDescription": {"text": "Test mocks multiple internal project collaborators or pairs internal mocks with weak assertions."},
+    },
+    {
         "id": "MUT-SURVIVED",
         "name": "SurvivingMutant",
         "shortDescription": {"text": "Targeted source mutation survived the mapped test suite."},
+    },
+    {
+        "id": "MUT-POLICY-FAILED",
+        "name": "PolicyCheckFailed",
+        "shortDescription": {"text": "Configured MutLens CI policy gate failed or was inconclusive."},
     },
 ]
 
@@ -99,15 +114,17 @@ def format_sarif(report: AnalysisReport) -> str:
                     "test_name": f.test_name,
                     "rule_name": f.rule_name,
                     "evidence": f.evidence,
+                    "evidence_kind": f.evidence_kind,
                 },
             }
         )
 
     for attr in report.attributions:
+        next_clause = f" Next: {attr.next_step}" if attr.next_step else ""
         msg_text = (
             f"Surviving {attr.operator} mutant in `{attr.func_name}` "
-            f"({attr.confidence.value} confidence -> {attr.suspected_category}): "
-            f"{attr.mutation_description}. {attr.summary}"
+            f"({attr.confidence.value} confidence, {attr.evidence_kind} -> {attr.suspected_category}): "
+            f"{attr.mutation_description}. {attr.summary}{next_clause}"
         )
         results.append(
             {
@@ -126,12 +143,25 @@ def format_sarif(report: AnalysisReport) -> str:
                     "mutant_id": attr.mutant_id,
                     "operator": attr.operator,
                     "confidence": attr.confidence.value,
+                    "evidence_kind": attr.evidence_kind,
                     "suspected_category": attr.suspected_category,
+                    "next_step": attr.next_step,
                     "evidence": list(attr.evidence),
                     "related_tests": list(attr.related_tests),
                 },
             }
         )
+
+    for chk in report.policy_checks:
+        if chk.status in {"failed", "inconclusive"}:
+            results.append(
+                {
+                    "ruleId": "MUT-POLICY-FAILED",
+                    "level": "error" if chk.status == "failed" else "warning",
+                    "message": {"text": f"[{chk.name}] ({chk.scope}) {chk.reason}"},
+                    "properties": chk.to_dict(),
+                }
+            )
 
     sarif_doc = {
         "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json",

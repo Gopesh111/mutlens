@@ -69,9 +69,14 @@ def analyze_mocks(
             )
         )
 
-    # TS007: Check whether any patch target shadows a project unit under test
+    # TS007 & TS010: Resolve patch targets against project units, re-exports, and static call chains
     exercised_modules = {sym.rsplit(".", 1)[0] for sym in exercised_symbols if "." in sym}
     exercised_modules.update(imported_modules)
+    callee_hops = index.collect_static_call_chain(exercised_symbols, max_depth=3)
+
+    unique_internal_targets: list[str] = []
+    seen_internal_set: set[str] = set()
+    first_internal_patch: PatchSite | None = None
 
     for patch in patches:
         if _is_external_boundary(patch.target, boundary_prefixes):
@@ -89,9 +94,18 @@ def analyze_mocks(
                 continue
 
         full_target = f"{sym_match.module}.{sym_match.qualname}" if sym_match else patch.target
+        if full_target not in seen_internal_set:
+            seen_internal_set.add(full_target)
+            unique_internal_targets.append(full_target)
+        if first_internal_patch is None:
+            first_internal_patch = patch
+
+        matched_targets = tuple(dict.fromkeys((full_target, patch.target)))
         is_direct_self_mock = full_target in exercised_symbols or (
             sym_match is not None and _test_name_targets_symbol(test_fn.name, sym_match.name)
         )
+        hop_distance = callee_hops.get(full_target)
+        is_in_call_chain = hop_distance is not None
         is_same_module_internal = mod_match in exercised_modules
 
         if is_direct_self_mock:
@@ -105,50 +119,101 @@ def analyze_mocks(
                     end_line=patch.end_line,
                     test_name=test_fn.qualname,
                     message=(
-                        f"Test `{test_fn.qualname}` patches `{patch.target}`, which directly shadows "
-                        "the unit under test instead of an external boundary."
+                        f"Test `{test_fn.qualname}` patches `{patch.target}`"
+                        + (f" (resolving to `{full_target}`)" if full_target != patch.target else "")
+                        + ", which directly shadows the unit under test instead of an external boundary."
                     ),
                     evidence=patch.raw_expr,
                     remediation=(
                         "Stop mocking the unit under test; execute the real implementation and mock "
                         "only external I/O boundaries (HTTP, DB, clock, filesystem)."
                     ),
-                    mock_targets=(patch.target,),
+                    mock_targets=matched_targets,
+                    evidence_kind="structural_pattern",
                 )
             )
-        elif is_same_module_internal:
+        elif is_in_call_chain or is_same_module_internal:
             sev = (
                 Severity.HIGH
                 if (profile.total_real_assertions == 0 or profile.strong_assertions == 0)
                 else Severity.MEDIUM
             )
+            rule_name = (
+                "internal-collaborator-mocking"
+                if is_in_call_chain and not is_same_module_internal
+                else "internal-unit-mocking"
+            )
+            chain_note = (
+                f" along a {hop_distance}-hop static call chain from the exercised function "
+                "(static AST reachability, not runtime proof)"
+                if is_in_call_chain
+                else f" inside module `{mod_match}` under test"
+            )
             findings.append(
                 StaticFinding(
                     rule_id="TS007",
-                    rule_name="internal-unit-mocking",
+                    rule_name=rule_name,
                     severity=sev,
                     file=module.rel_path,
                     line=patch.line,
                     end_line=patch.end_line,
                     test_name=test_fn.qualname,
                     message=(
-                        f"Test `{test_fn.qualname}` patches internal symbol `{patch.target}` "
-                        f"inside module `{mod_match}` under test."
+                        f"Test `{test_fn.qualname}` patches internal symbol `{patch.target}`"
+                        + (f" (`{full_target}`)" if full_target != patch.target else "")
+                        + f"{chain_note}."
                     ),
                     evidence=patch.raw_expr,
                     remediation=(
-                        "Verify whether mocking an internal helper hides bugs in `{}`.".format(mod_match)
+                        f"Verify whether mocking `{full_target}` bypasses real business logic in `{mod_match}`."
                     ),
-                    mock_targets=(patch.target,),
+                    mock_targets=matched_targets,
+                    evidence_kind="structural_pattern",
                 )
             )
+
+    # TS010: Multiple internal mocks or single internal mock combined with zero strong value assertions
+    has_weak_only_asserts = profile.strong_assertions == 0 and profile.exception_assertions == 0
+    if len(unique_internal_targets) >= 2 or (len(unique_internal_targets) == 1 and has_weak_only_asserts):
+        chain_hits = [t for t in unique_internal_targets if t in callee_hops or t in exercised_symbols]
+        sev = Severity.HIGH if (has_weak_only_asserts or len(chain_hits) >= 2) else Severity.MEDIUM
+        target_line = first_internal_patch.line if first_internal_patch else test_fn.start_line
+        target_end = first_internal_patch.end_line if first_internal_patch else test_fn.end_line
+        findings.append(
+            StaticFinding(
+                rule_id="TS010",
+                rule_name="excessive-internal-mocking",
+                severity=sev,
+                file=module.rel_path,
+                line=target_line,
+                end_line=target_end,
+                test_name=test_fn.qualname,
+                message=(
+                    f"Test `{test_fn.qualname}` patches {len(unique_internal_targets)} internal project unit(s) "
+                    f"({', '.join(unique_internal_targets[:3])})"
+                    + (" while making no concrete value assertions" if has_weak_only_asserts else "")
+                    + "; static call analysis suggests core business logic may be bypassed (cannot verify dynamic runtime paths statically)."
+                ),
+                evidence=", ".join(unique_internal_targets),
+                remediation=(
+                    "Let real internal collaborators run together and limit mocks to external I/O boundaries "
+                    "(HTTP, databases, queues, clocks)."
+                ),
+                mock_targets=tuple(unique_internal_targets),
+                evidence_kind="structural_pattern",
+            )
+        )
 
     return findings
 
 
 def _is_external_boundary(target: str, boundary_prefixes: tuple[str, ...]) -> bool:
+    """Match module/attribute prefixes on dotted segment boundaries (never `open` -> `open_billing`)."""
     for prefix in boundary_prefixes:
-        if target == prefix or target.startswith(prefix):
+        if prefix.endswith("."):
+            if target.startswith(prefix):
+                return True
+        elif target == prefix or target.startswith(prefix + "."):
             return True
     return False
 

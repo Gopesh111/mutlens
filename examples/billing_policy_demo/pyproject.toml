@@ -1,0 +1,10 @@
+[tool.mutlens]
+max_mutants = 25
+timeout_sec = 10.0
+
+[[tool.mutlens.policies]]
+name = "critical-billing"
+paths = ["billing/"]
+min_kill_rate = 85.0
+fail_on = "medium"
+max_inconclusive = 0

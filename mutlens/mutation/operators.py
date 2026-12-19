@@ -46,6 +46,16 @@ _BOOL_SWAP: dict[type[ast.boolop], type[ast.boolop]] = {
 }
 
 
+@dataclass(frozen=True)
+class _PendingMutant:
+    """Lightweight mutant descriptor before expensive AST copy/unparse materialization."""
+
+    spec: MutantSpec
+    mod: ParsedModule
+    node_idx: int
+    mutator: object
+
+
 def generate_mutants(
     parsed_sources: list[ParsedModule],
     max_mutants: int = 60,
@@ -55,9 +65,10 @@ def generate_mutants(
     """
     Generate conservative AST mutants across parsed source modules.
 
-    Round-robins across files so one large file does not exhaust `max_mutants`.
+    Round-robins lightweight candidates across files first, then deep-copies
+    and unparses only up to `max_mutants` materialized mutants.
     """
-    per_file_mutants: list[list[GeneratedMutant]] = []
+    per_file_pending: list[list[_PendingMutant]] = []
 
     for mod in parsed_sources:
         if target_lines_by_file is not None and mod.rel_path not in target_lines_by_file:
@@ -66,40 +77,50 @@ def generate_mutants(
         preferred_syms = (
             preferred_symbols_by_file.get(mod.rel_path) if preferred_symbols_by_file else None
         )
-        file_muts = _generate_for_module(
+        pending = _collect_pending_for_module(
             mod,
             allowed_lines=allowed_lines,
             preferred_symbols=preferred_syms,
         )
-        if file_muts:
-            per_file_mutants.append(file_muts)
+        if pending:
+            per_file_pending.append(pending)
 
-    # Round-robin across files up to max_mutants
+    # Round-robin across files, materializing AST copies lazily up to max_mutants
     selected: list[GeneratedMutant] = []
-    idx = 0
+    cursors = [0] * len(per_file_pending)
     while len(selected) < max_mutants:
         added_any = False
-        for bucket in per_file_mutants:
-            if idx < len(bucket):
-                selected.append(bucket[idx])
+        for b_idx, bucket in enumerate(per_file_pending):
+            while cursors[b_idx] < len(bucket):
+                cand = bucket[cursors[b_idx]]
+                cursors[b_idx] += 1
+                mutated_src = _apply_mutation_at_index(cand.mod.tree, cand.node_idx, cand.mutator)
+                if mutated_src is None or mutated_src == cand.mod.source:
+                    continue
+                selected.append(GeneratedMutant(spec=cand.spec, mutated_source=mutated_src))
                 added_any = True
-                if len(selected) >= max_mutants:
-                    break
+                break
+            if len(selected) >= max_mutants:
+                break
         if not added_any:
             break
-        idx += 1
 
     return selected
 
 
-def _generate_for_module(
+def _build_node_index_map(root: ast.AST) -> dict[int, int]:
+    return {id(node): idx for idx, node in enumerate(_iter_dfs(root))}
+
+
+def _collect_pending_for_module(
     mod: ParsedModule,
     allowed_lines: set[int] | None = None,
     preferred_symbols: set[str] | None = None,
-) -> list[GeneratedMutant]:
+) -> list[_PendingMutant]:
     module_name = file_path_to_module(mod.rel_path) or mod.rel_path
-    results: list[GeneratedMutant] = []
+    results: list[_PendingMutant] = []
     seen_keys: set[tuple[int, str, str]] = set()
+    node_idx_by_id: dict[int, int] | None = None
 
     # Collect top-level functions and class methods with paths into `mod.tree`
     func_entries = _collect_function_entries(mod.tree)
@@ -130,8 +151,10 @@ def _generate_for_module(
                     continue
                 seen_keys.add(dedup_key)
 
-                mutated_src = _apply_indexed_mutation(mod.tree, target_node, mutator)
-                if mutated_src is None or mutated_src == mod.source:
+                if node_idx_by_id is None:
+                    node_idx_by_id = _build_node_index_map(mod.tree)
+                node_idx = node_idx_by_id.get(id(target_node))
+                if node_idx is None:
                     continue
 
                 raw_id = f"{mod.rel_path}:{line}:{operator}:{mut_snip}"
@@ -148,7 +171,14 @@ def _generate_for_module(
                     mutated_snippet=mut_snip,
                     description=desc,
                 )
-                results.append(GeneratedMutant(spec=spec, mutated_source=mutated_src))
+                results.append(
+                    _PendingMutant(
+                        spec=spec,
+                        mod=mod,
+                        node_idx=node_idx,
+                        mutator=mutator,
+                    )
+                )
 
     return results
 
@@ -342,7 +372,14 @@ def _apply_indexed_mutation(
     target_idx = _find_node_index(original_tree, target_node)
     if target_idx is None:
         return None
+    return _apply_mutation_at_index(original_tree, target_idx, mutator)
 
+
+def _apply_mutation_at_index(
+    original_tree: ast.Module,
+    target_idx: int,
+    mutator,
+) -> str | None:
     tree_copy = copy.deepcopy(original_tree)
     clone_node = _get_node_by_index(tree_copy, target_idx)
     if clone_node is None:

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mutlens"
-version = "0.1.0"
+version = "0.2.0"
 description = "AST test-theater detector and diff-scoped mutation auditor for Python pytest suites"
 readme = "README.md"
 license = { text = "MIT" }

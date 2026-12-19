@@ -15,6 +15,7 @@ from mutlens.models import (
     MutantStatus,
     SourceTestLink,
     StaticFinding,
+    to_pytest_node_id,
 )
 
 
@@ -41,22 +42,24 @@ def attribute_survivors(
             continue
 
         mut = res.mutant
-        # Gather all tests linked to this source file/function
-        relevant_links = [
+        executed_set = set(res.tests_run)
+
+        # Gather tests linked to this source file/function
+        all_relevant = [
             lnk
             for lnk in links
             if lnk.source_file == mut.file
             and (lnk.symbol_name == mut.func_name or lnk.symbol_name is None)
         ]
 
-        # Also include any test that directly patches this exact mutated symbol/module via TS007
+        # Also include any test that directly patches this exact mutated symbol/module via TS007/TS010
         full_mut_sym = f"{mut.module}.{mut.func_name}"
         for f in static_findings:
-            if f.rule_id == "TS007" and any(
+            if f.rule_id in {"TS007", "TS010"} and any(
                 t == full_mut_sym or t == mut.module
                 for t in f.mock_targets
             ):
-                relevant_links.append(
+                all_relevant.append(
                     SourceTestLink(
                         test_file=f.file,
                         test_name=f.test_name,
@@ -67,8 +70,27 @@ def attribute_survivors(
                     )
                 )
 
-        # Rank direct symbol links ahead of module-level or name-matched links
-        link_rank = {"direct_call": 0, "module_import": 1, "name_match": 2}
+        # Filter to tests that actually executed when runner recorded tests_run
+        if executed_set:
+            has_node_ids = any("::" in target for target in executed_set)
+            executed_relevant = [
+                lnk
+                for lnk in all_relevant
+                if (
+                    to_pytest_node_id(lnk.test_file, lnk.test_name) in executed_set
+                    if has_node_ids
+                    else lnk.test_file in executed_set
+                )
+            ]
+        else:
+            executed_relevant = all_relevant
+
+        # Prefer symbol-specific execution links over broad file-level `module_import` links
+        symbol_links = [lnk for lnk in executed_relevant if lnk.symbol_name == mut.func_name]
+        relevant_links = symbol_links if symbol_links else executed_relevant
+
+        # Rank direct symbol links ahead of transitive-call, module-import, or name-matched links
+        link_rank = {"direct_call": 0, "transitive_call": 1, "module_import": 2, "name_match": 3}
         best_link_by_test: dict[tuple[str, str], SourceTestLink] = {}
         for lnk in relevant_links:
             key = (lnk.test_file, lnk.test_name)
@@ -76,8 +98,6 @@ def attribute_survivors(
             if prev is None or link_rank.get(lnk.link_kind, 9) < link_rank.get(prev.link_kind, 9):
                 best_link_by_test[key] = lnk
 
-        # Filter to tests actually executed if node-level targets are present
-        executed_set = set(res.tests_run)
         linked_tests = list(best_link_by_test.values())
         total_tests = len(linked_tests)
 
@@ -131,10 +151,17 @@ def attribute_survivors(
             ]
             if executed_set:
                 evidence.append(f"Executed pytest target(s): {', '.join(sorted(executed_set)[:3])}.")
+            if total_tests > len(flawed_tests):
+                clean_count = total_tests - len(flawed_tests)
+                evidence.append(
+                    f"{clean_count} other linked test(s) without detected static smells also executed this target (downgrading confidence)."
+                )
 
+            category = category_for_rule(top_finding.rule_id)
             summary = (
-                f"Suspected {category_for_rule(top_finding.rule_id).replace('_', ' ')} in "
-                f"`{top_link.test_name}` ({top_finding.rule_id}) allowed `{mut.operator}` mutant to survive."
+                f"Suspected {category.replace('_', ' ')} in "
+                f"`{top_link.test_name}` ({top_finding.rule_id}) correlates with `{mut.operator}` mutant survival "
+                "(evidence-based suspect, not formal causal proof)."
             )
             attributions.append(
                 Attribution(
@@ -144,9 +171,11 @@ def attribute_survivors(
                     line=mut.line,
                     operator=mut.operator,
                     mutation_description=mut.description,
-                    suspected_category=category_for_rule(top_finding.rule_id),
+                    suspected_category=category,
                     confidence=top_conf,
+                    evidence_kind="heuristic_inference",
                     summary=summary,
+                    next_step=_next_step_for(category, mut.func_name, mut.operator),
                     evidence=tuple(evidence),
                     related_findings=related_findings,
                     related_tests=related_tests,
@@ -157,6 +186,7 @@ def attribute_survivors(
             if linked_tests:
                 test_labels = tuple(f"{lnk.test_file}::{lnk.test_name}" for lnk in linked_tests)
                 category = "missing_edge_case_or_equivalent_mutant"
+                evidence_kind = "heuristic_inference"
                 summary = (
                     f"Mapped test(s) ({', '.join(lnk.test_name for lnk in linked_tests[:3])}) "
                     "had no matching static test-theater smells; surviving mutant suggests an "
@@ -164,17 +194,18 @@ def attribute_survivors(
                 )
                 evidence = (
                     f"Mutant `{mut.operator}` in `{mut.func_name}` survived against {len(linked_tests)} mapped test(s).",
-                    "No compatible TS001-TS008 findings detected in those mapped test(s).",
+                    "No compatible TS001-TS010 findings detected in those mapped test(s).",
                 )
             else:
                 test_labels = ()
                 category = "uncovered_function_or_indirect_call"
+                evidence_kind = "uncertain"
                 summary = (
-                    f"No direct test link found for `{mut.file}:{mut.func_name}`; "
-                    "the function may be untested or exercised only indirectly."
+                    f"No direct or static transitive test link found for `{mut.file}:{mut.func_name}`; "
+                    "static analysis cannot determine whether dynamic dispatch or fixtures exercised it."
                 )
                 evidence = (
-                    f"Source symbol `{mut.func_name}` had 0 direct/module test mappings.",
+                    f"Source symbol `{mut.func_name}` had 0 direct/transitive/module test mappings.",
                     f"Executed fallback targets: {', '.join(sorted(executed_set)[:3]) or 'none'}.",
                 )
 
@@ -188,7 +219,9 @@ def attribute_survivors(
                     mutation_description=mut.description,
                     suspected_category=category,
                     confidence=Confidence.LOW,
+                    evidence_kind=evidence_kind,
                     summary=summary,
+                    next_step=_next_step_for(category, mut.func_name, mut.operator),
                     evidence=evidence,
                     related_findings=(),
                     related_tests=test_labels,
@@ -196,3 +229,51 @@ def attribute_survivors(
             )
 
     return attributions
+
+
+_NEXT_STEP_TEMPLATES: dict[str, str] = {
+    "self_target_or_internal_mocking": (
+        "Remove the internal patch targeting `{func}` (or its collaborator) and test the real function while mocking only external I/O boundaries."
+    ),
+    "excessive_internal_mocking": (
+        "Reduce internal mocks so real business logic in `{func}` executes end-to-end; limit patches to external network, DB, clock, or filesystem calls."
+    ),
+    "swallowed_exception_hiding_failure": (
+        "Replace broad `except` blocks with `pytest.raises(...)` for expected errors so `{func}` exception changes fail the test."
+    ),
+    "status_only_assertion": (
+        "Assert concrete payload values or state changes produced by `{func}` rather than checking only the HTTP 2xx status code."
+    ),
+    "weak_existence_assertion": (
+        "Add assertions checking concrete computed values or fields returned by `{func}` instead of only `is not None` or `isinstance`."
+    ),
+    "tautological_assertion": (
+        "Replace the self-referential comparison on `{func}` with an independently computed expected constant."
+    ),
+    "mock_only_verification": (
+        "Assert return values or state mutations produced by `{func}` in addition to mock call counts."
+    ),
+    "assertion_free_test": (
+        "Add value, state, or exception assertions verifying `{func}` behavior."
+    ),
+    "always_true_assertion": (
+        "Fix the unconditionally truthy assertion so it validates `{func}` behavior."
+    ),
+    "uncalled_mock_assertion": (
+        "Add trailing `()` to invoke the mock assertion method."
+    ),
+    "missing_edge_case_or_equivalent_mutant": (
+        "Inspect `{func}` for an untested `{op}` branch/boundary case, or verify whether the mutation is semantically equivalent."
+    ),
+    "uncovered_function_or_indirect_call": (
+        "Check if `{func}` lacks direct unit tests or is only reached via dynamic fixtures/callbacks."
+    ),
+}
+
+
+def _next_step_for(category: str, func_name: str, operator: str) -> str:
+    template = _NEXT_STEP_TEMPLATES.get(
+        category,
+        "Review mapped tests for `{func}` to confirm whether `{op}` survival reflects a missing assertion or equivalent mutant.",
+    )
+    return template.format(func=func_name, op=operator)

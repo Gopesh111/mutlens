@@ -32,8 +32,8 @@ python -m mutlens.cli analyze examples/sample_project --verbose
 1. **Detection Rules (`mutlens/analyzer/`):**
    - Implement pure AST analysis without executing user code.
    - Guard against false positives (for example, external I/O mocks vs. internal-unit mocks, or `pytest.skip` vs. empty tests).
-   - Register semantic compatibility in `mutlens/attribution/confidence.py` and rule metadata in `mutlens/reporting/sarif_report.py`.
-   - Add both positive and negative unit tests in `tests/test_static_rules.py`.
+   - Register semantic compatibility in `mutlens/attribution/confidence.py`, next-step hints in `mutlens/attribution/correlator.py`, and rule metadata in `mutlens/reporting/sarif_report.py`.
+   - Add positive, negative, and false-positive guard tests in `tests/test_static_rules.py` or `tests/test_v02_feedback_regressions.py`.
 
 2. **Mutation Operators (`mutlens/mutation/operators.py`):**
    - Prefer conservative, high-signal transformations that minimize equivalent mutants.

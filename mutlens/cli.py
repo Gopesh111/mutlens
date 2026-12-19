@@ -15,6 +15,7 @@ from mutlens.git_diff import compute_git_diff_scope
 from mutlens.models import AnalysisReport, Severity
 from mutlens.mutation.operators import generate_mutants
 from mutlens.mutation.runner import run_mutations
+from mutlens.policy import evaluate_policies, load_baseline_report
 from mutlens.reporting import format_json, format_markdown, format_sarif, format_terminal
 
 
@@ -102,7 +103,24 @@ def build_parser() -> argparse.ArgumentParser:
         "--min-kill-rate",
         type=float,
         default=None,
-        help="Return exit code 1 if mutation kill rate falls below this percentage (0-100).",
+        help="Return exit code 1 if mutation kill rate falls below this percentage (0-100; timeouts excluded from kills).",
+    )
+    analyze_p.add_argument(
+        "--max-inconclusive",
+        type=int,
+        default=None,
+        help="Return exit code 1 if inconclusive mutants (timeout/error/skipped) exceed this count.",
+    )
+    analyze_p.add_argument(
+        "--baseline",
+        default=None,
+        help="Path to a prior MutLens JSON report for baseline delta comparison.",
+    )
+    analyze_p.add_argument(
+        "--max-kill-rate-drop",
+        type=float,
+        default=None,
+        help="Return exit code 1 if mutation kill rate drops below baseline by more than this percentage.",
     )
     analyze_p.add_argument(
         "--inherit-env",
@@ -158,10 +176,16 @@ def run_analyze(args: argparse.Namespace) -> tuple[AnalysisReport, int]:
         cfg.max_mutants = max(1, args.max_mutants)
     if args.timeout is not None:
         cfg.timeout_sec = max(0.5, args.timeout)
-    if args.fail_on:
+    if getattr(args, "fail_on", None):
         cfg.fail_on = args.fail_on
-    if args.min_kill_rate is not None:
+    if getattr(args, "min_kill_rate", None) is not None:
         cfg.min_kill_rate = args.min_kill_rate
+    if getattr(args, "max_inconclusive", None) is not None:
+        cfg.max_inconclusive = max(0, args.max_inconclusive)
+    if getattr(args, "baseline", None):
+        cfg.baseline_path = args.baseline
+    if getattr(args, "max_kill_rate_drop", None) is not None:
+        cfg.max_kill_rate_drop = max(0.0, args.max_kill_rate_drop)
     if getattr(args, "inherit_env", False):
         cfg.inherit_env = True
 
@@ -226,7 +250,24 @@ def run_analyze(args: argparse.Namespace) -> tuple[AnalysisReport, int]:
             links=static_res.links,
         )
 
-    exit_code = compute_exit_code(report, cfg.fail_on, cfg.min_kill_rate)
+    baseline_data = None
+    baseline_error: str | None = None
+    if cfg.baseline_path:
+        b_path = Path(cfg.baseline_path)
+        if not b_path.is_absolute():
+            b_path = (root / b_path).resolve()
+        baseline_data, baseline_error = load_baseline_report(b_path)
+        if baseline_error:
+            report.notes.append(baseline_error)
+
+    policy_checks, baseline_cmp, exit_code = evaluate_policies(
+        report,
+        cfg,
+        baseline_data=baseline_data,
+        baseline_error=baseline_error,
+    )
+    report.policy_checks = policy_checks
+    report.baseline_comparison = baseline_cmp
     return report, exit_code
 
 
@@ -235,17 +276,12 @@ def compute_exit_code(
     fail_on: str | None,
     min_kill_rate: float | None,
 ) -> int:
-    if fail_on:
-        rank = {Severity.HIGH: 3, Severity.MEDIUM: 2, Severity.LOW: 1}
-        threshold = rank[Severity(fail_on)]
-        if any(rank[f.severity] >= threshold for f in report.static_findings):
-            return 1
-    if min_kill_rate is not None:
-        if report.baseline_passed is False:
-            return 1
-        if report.kill_rate is not None and report.kill_rate < min_kill_rate:
-            return 1
-    return 0
+    """Backward-compatible exit code helper for simple static/kill-rate gates."""
+    from mutlens.config import MutLensConfig
+
+    cfg = MutLensConfig(fail_on=fail_on, min_kill_rate=min_kill_rate)
+    _, _, code = evaluate_policies(report, cfg)
+    return code
 
 
 def main(argv: Sequence[str] | None = None) -> int:
